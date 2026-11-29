@@ -145,4 +145,12 @@ class Config:
             "MAX_UPLOAD_BYTES": int(os.getenv("MAX_UPLOAD_BYTES") or str(20 * 1024 * 1024)),
             "UPLOAD_ALLOWED_EXT": upload_allowed_ext,
             "UPLOAD_MAX_FILES": int(os.getenv("UPLOAD_MAX_FILES") or "10"),
+            # 会话 / 记住我 cookie 的属性：上面 dataclass 里的默认值不会进 app.config（这里只返回字典），
+            # 以前漏了这几项，线上会话 cookie 用的是 Flask 默认值、不带 SameSite（2026-11-29 巡检发现）。
+            # 名字沿用线上现在的 Flask / Flask-Login 默认名（session、remember_token），改名会让所有人被迫重新登录一次。
+            # Secure 由 create_app() 按 FORCE_HTTPS 设置（本机 http 调试时要关掉）。
+            "SESSION_COOKIE_HTTPONLY": True,
+            "SESSION_COOKIE_SAMESITE": "Lax",
+            "REMEMBER_COOKIE_HTTPONLY": True,
+            "REMEMBER_COOKIE_SAMESITE": "Lax",
         }
