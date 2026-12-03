@@ -1,0 +1,117 @@
+# main 推送检测（开发铁律的服务器端兜底，2026-12-03；由 flow.py guard-install 写入，改模板在
+# ~/.claude/skills/finish-branch/templates/main-guard.yml，再 guard-install 一次）。
+# GitHub 免费版私有库没有分支保护，本机钩子只管得住本机 Claude 发出的命令；网页上点合并、别的电脑直接推送都拦不住。
+# 核对：推到 main 的每个提交都必须是某个 PR 经 flow.py merge squash 合并出来的
+# （GitHub 记录它是那个 PR 的合并提交，提交说明里有"审核："一行）。不是就失败 → main 变红 → flow.py 挡住之后的合并，
+# 直到有人用 --fixes-main 的 PR 处理（回退那次推送，或者补审核后说明原因）。强制推送直接失败。
+# 提交说明里写 [skip ci] 的推送不会触发 push 事件，所以每天北京时间 09:17 再核对一次：从装上本检测的那个提交起，
+# main 上最近 100 个提交逐个查（不按日期筛，免得漏掉提交日期早、推送晚的）。
+# 已经处理过的违规提交（--fixes-main 的 PR 回退或补审后），在 main 上的 .github/main-guard-ack.txt 里写一行
+# "<提交号> <原因>"（提交号至少 7 位），两种核对都跳过它，免得每天重新变红。
+name: main 推送检测
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  guard:
+    name: 只经 flow.py 合并进 main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 核对提交
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: main
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          FORCED: ${{ github.event.forced }}
+          GUARD_FILE: .github/workflows/main-guard.yml
+          ACK_FILE: .github/main-guard-ack.txt
+        run: |
+          set -euo pipefail
+          # GitHub 接口偶尔 5xx、限流：每次调用失败重试 3 次，都失败才算失败（免得一次抖动就让 main 变红、挡住所有合并）
+          ghr() {
+            local out i
+            for i in 1 2 3; do
+              if out=$(gh "$@"); then printf '%s' "$out"; return 0; fi
+              if [ "$i" -lt 3 ]; then sleep "${GUARD_RETRY_SLEEP:-10}"; fi
+            done
+            return 1
+          }
+          # 登记文件不存在（或查不到）就当没有登记：只会多报，不会漏报
+          ack=""
+          if c=$(gh api "repos/$REPO/contents/$ACK_FILE?ref=$BRANCH" --jq '.content' 2>/dev/null); then
+            ack=$(printf '%s' "$c" | base64 -d 2>/dev/null || true)
+          fi
+          acked() {
+            local f _
+            while read -r f _; do
+              f=${f%$'\r'}
+              if [ "${#f}" -ge 7 ] && [ "${1#"$f"}" != "$1" ]; then return 0; fi
+            done <<< "$ack"
+            return 1
+          }
+          if [ "$EVENT" = "push" ]; then
+            if [ "$FORCED" = "true" ]; then
+              echo "::error::$BRANCH 被强制推送（$BEFORE → $AFTER）。开发铁律不许改写 main 的历史"
+              exit 1
+            fi
+            if [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              shas="$AFTER"
+            else
+              shas=$(ghr api "repos/$REPO/compare/$BEFORE...$AFTER" --jq '.commits[].sha')
+            fi
+          else
+            # 定时 / 手动：main 上最近 100 个提交，查到装上本检测的那个提交为止（以前的提交不追溯）
+            installed=$(ghr api "repos/$REPO/commits?sha=$BRANCH&path=$GUARD_FILE&per_page=100" --jq '.[-1].sha // empty')
+            if [ -z "$installed" ]; then
+              echo "::warning::找不到装上本检测的提交，这次不核对"
+              exit 0
+            fi
+            # 先存进变量：查询失败时让脚本失败，而不是循环一个空列表、看起来是绿的
+            recent=$(ghr api "repos/$REPO/commits?sha=$BRANCH&per_page=100" --jq '.[].sha')
+            shas=""
+            for s in $recent; do
+              shas="$shas $s"
+              if [ "$s" = "$installed" ]; then break; fi
+            done
+          fi
+          bad=0
+          for s in $shas; do
+            if acked "$s"; then
+              echo "提交 ${s:0:7}：已在 $ACK_FILE 里登记处理过，跳过"
+              continue
+            fi
+            prs=""
+            for try in 1 2 3; do
+              # 刚合并时 GitHub 可能还没建好提交和 PR 的对应关系：查不到就等 10 秒再查，最多 3 次
+              prs=$(ghr api "repos/$REPO/commits/$s/pulls" \
+                --jq "[.[] | select(.merged_at != null and .merge_commit_sha == \"$s\" and .base.ref == \"$BRANCH\") | .number | tostring] | join(\",\")")
+              [ -n "$prs" ] && break
+              if [ "$try" -lt 3 ]; then sleep "${GUARD_RETRY_SLEEP:-10}"; fi
+            done
+            if [ -z "$prs" ]; then
+              echo "::error::提交 ${s:0:7} 不是任何 PR 的合并提交（直接推到了 $BRANCH？）"
+              bad=1
+              continue
+            fi
+            msg=$(ghr api "repos/$REPO/commits/$s" --jq .commit.message)
+            if ! printf '%s\n' "$msg" | grep -q '^审核：'; then
+              echo "::error::提交 ${s:0:7}（PR #$prs）的说明里没有\"审核：\"一行，不是经 flow.py merge 合并的（网页上点的合并？）"
+              bad=1
+            else
+              echo "提交 ${s:0:7}：PR #$prs，经 flow.py 合并"
+            fi
+          done
+          exit $bad
