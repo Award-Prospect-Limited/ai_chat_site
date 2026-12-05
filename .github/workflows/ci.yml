@@ -33,7 +33,8 @@ env:
 jobs:
   check:
     name: 轻量检查（语法、lint、单元测试）
-    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
+    # 公开仓库：写死 GitHub 托管机，不读 RUNS_ON（fork 来的 PR 代码绝不能跑到自建构建机上）
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
