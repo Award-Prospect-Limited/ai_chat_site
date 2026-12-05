@@ -26,7 +26,7 @@ env:
   APP_DIR: .               # 代码所在目录（相对仓库根）
   PYTHON_VERSION: '3.11'   # 和生产同一个小版本（看 Dockerfile 的 FROM），不然新语法在 CI 能过、上线起不来
   INSTALL_CMD: ''          # 装依赖的命令；空着就按 requirements.txt → pyproject.toml（有 [project] 才装）自动装；什么都不用装填 true
-  PYTEST_ARGS: ''          # 例如 -m "not db" 或 --ignore=tests/e2e（要连数据库、外网的测试排除掉）；填了却一个测试都没跑到算失败
+  PYTEST_ARGS: 'tests'     # 只跑 tests/（scripts/smoke_test.py 只许在本地开发库上跑）； 例如 -m "not db" 或 --ignore=tests/e2e（要连数据库、外网的测试排除掉）；填了却一个测试都没跑到算失败
   SKIP_STEPS: ''           # 暂时不跑的步骤，空格分隔：syntax lint test
   # PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/   # 跑在国内构建机、下载慢时打开（pip 自己认这个变量）
 
