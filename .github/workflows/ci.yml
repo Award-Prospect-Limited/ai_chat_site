@@ -1,0 +1,108 @@
+# 轻量 CI（Python 项目）。来源：kit ops/ci-template/ci-python.yml，模板版本 1（照抄，只改下面 env 里"每个仓库按需改"那几项）。
+# 只跑装依赖、语法检查、lint、单元测试：不起数据库、不跑端到端，目标 5～10 分钟。
+# 语法检查（compileall）总是跑；有 ruff 配置（pyproject.toml 的 [tool.ruff]、ruff.toml）才跑 ruff；
+# 有 tests/ 目录或 pytest 配置才跑 pytest。暂时跑不过的步骤写进 SKIP_STEPS，修好再删。
+# 跑在哪：仓库变量 RUNS_ON（如 personal-ci），没设就用 GitHub 托管机。
+# 只改仓库根 docs/ 或根目录 .md 的推送和 PR 不跑（和 flow.py 认的"只改文档"一致）。
+name: CI
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['docs/**', '*.md']
+  pull_request:
+    paths-ignore: ['docs/**', '*.md']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # —— 每个仓库按需改 ——
+  APP_DIR: .               # 代码所在目录（相对仓库根）
+  PYTHON_VERSION: '3.11'   # 和生产同一个小版本（看 Dockerfile 的 FROM），不然新语法在 CI 能过、上线起不来
+  INSTALL_CMD: ''          # 装依赖的命令；空着就按 requirements.txt → pyproject.toml（有 [project] 才装）自动装；什么都不用装填 true
+  PYTEST_ARGS: ''          # 例如 -m "not db" 或 --ignore=tests/e2e（要连数据库、外网的测试排除掉）；填了却一个测试都没跑到算失败
+  SKIP_STEPS: ''           # 暂时不跑的步骤，空格分隔：syntax lint test
+  # PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/   # 跑在国内构建机、下载慢时打开（pip 自己认这个变量）
+
+jobs:
+  check:
+    name: 轻量检查（语法、lint、单元测试）
+    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # 不把 GITHUB_TOKEN 留在 .git/config 里，依赖的安装脚本读不到
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: 写检查脚本
+        run: |
+          cat > "$RUNNER_TEMP/kit-ci.sh" <<'KIT_CI'
+          #!/usr/bin/env bash
+          # 用法：kit-ci.sh install | syntax | lint | test（在 APP_DIR 里跑）
+          set -euo pipefail
+          step="${1:?缺步骤名}"
+          skipped() { case " ${SKIP_STEPS:-} " in *" $1 "*) return 0 ;; esac; return 1; }
+          note() { echo "::notice::$*"; }
+          has_ruff() { grep -qs '^\[tool\.ruff' pyproject.toml || [ -f ruff.toml ] || [ -f .ruff.toml ]; }
+          has_tests() { [ -d tests ] || [ -f pytest.ini ] || grep -qs '^\[tool\.pytest' pyproject.toml; }
+          has_mod() { python -c "import $1" >/dev/null 2>&1; }
+          case "$step" in
+            venv)
+              # 每个任务一个新虚拟环境：自建运行器上 setup-python 的解释器跨任务共用，直接装进去会留下上次的包
+              python -m venv "${RUNNER_TEMP:-/tmp}/kit-venv"
+              echo "${RUNNER_TEMP:-/tmp}/kit-venv/bin" >> "${GITHUB_PATH:-/dev/null}" ;;
+            install)
+              if [ -n "${INSTALL_CMD:-}" ]; then bash -euo pipefail -c "$INSTALL_CMD"
+              elif [ -f requirements.txt ]; then
+                python -m pip install -r requirements.txt
+                for f in requirements-dev.txt requirements_dev.txt; do
+                  if [ -f "$f" ]; then python -m pip install -r "$f"; fi
+                done
+              elif grep -qs '^\[project\]' pyproject.toml; then python -m pip install -e ".[dev]"
+              else note "install：没有 requirements.txt，pyproject.toml 也不是可安装的包，不装依赖（要装的写 INSTALL_CMD）"; fi
+              # 项目自己没列的检查工具才补装（最好写进项目的开发依赖，版本由项目定）
+              if ! skipped test && has_tests && ! has_mod pytest; then note "依赖里没有 pytest，补装"; python -m pip install pytest; fi
+              if ! skipped lint && has_ruff && ! has_mod ruff; then note "依赖里没有 ruff，补装"; python -m pip install ruff; fi ;;
+            syntax)
+              if skipped syntax; then note "syntax：写在 SKIP_STEPS 里，这次不跑"
+              else python -m compileall -q -x '/(\.venv|venv|node_modules|\.git|build|dist)/' .; fi ;;
+            lint)
+              if skipped lint; then note "lint：写在 SKIP_STEPS 里，这次不跑"
+              elif has_ruff; then python -m ruff check .
+              else note "lint：没有 ruff 配置，跳过"; fi ;;
+            test)
+              if skipped test; then note "test：写在 SKIP_STEPS 里，这次不跑"
+              elif has_tests; then
+                eval "set -- ${PYTEST_ARGS:-}"
+                rc=0; python -m pytest -q "$@" || rc=$?
+                if [ "$rc" -eq 5 ] && [ -n "${PYTEST_ARGS:-}" ]; then
+                  echo "::error::PYTEST_ARGS 写的是 ${PYTEST_ARGS}，一个测试都没跑到：标记或路径写错了"; exit 5
+                elif [ "$rc" -eq 5 ]; then note "test：pytest 没收集到测试"
+                elif [ "$rc" -ne 0 ]; then exit "$rc"; fi
+              else note "test：没有 tests/ 目录也没有 pytest 配置，跳过"; fi ;;
+            *) echo "::error::不认识的步骤：$step"; exit 2 ;;
+          esac
+          KIT_CI
+      - name: 建虚拟环境
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" venv
+      - name: 装依赖
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" install
+      - name: 语法检查
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" syntax
+      - name: 静态检查（ruff）
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" lint
+      - name: 单元测试
+        working-directory: ${{ env.APP_DIR }}
+        run: bash "$RUNNER_TEMP/kit-ci.sh" test
